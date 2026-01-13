@@ -6,6 +6,7 @@ use flate2::write::GzEncoder;
 use flate2::read::GzDecoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
+use rusqlite::Connection;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ProfileManifest {
@@ -59,10 +60,70 @@ pub async fn create_profile(state: State<'_, AppState>, name: String) -> Result<
 }
 
 #[tauri::command]
-pub async fn update_profile(id: String, updates: serde_json::Value) -> Result<()> {
+pub async fn update_profile(state: State<'_, AppState>, id: String, updates: serde_json::Value) -> Result<()> {
     tracing::info!("Updating profile: {}", id);
+    let conn = state.db.lock().map_err(|_| AppError::Custom("DB lock poisoned".to_string()))?;
+    update_profile_db(&conn, &id, &updates)
+}
 
-    // TODO: Implement profile update
+fn update_profile_db(conn: &Connection, id: &str, updates: &serde_json::Value) -> Result<()> {
+    let updates_obj = updates.as_object().ok_or_else(|| AppError::Custom("Updates must be a JSON object".to_string()))?;
+
+    // Check if profile exists and get current values
+    let mut stmt = conn.prepare("SELECT name, description, icon, color, active, last_used, play_time FROM profiles WHERE id = ?1")?;
+
+    let mut current_values = stmt.query_row([id], |row| {
+        Ok((
+            row.get::<_, String>(0)?, // name
+            row.get::<_, String>(1)?, // description
+            row.get::<_, String>(2)?, // icon
+            row.get::<_, String>(3)?, // color
+            row.get::<_, bool>(4)?,   // active
+            row.get::<_, String>(5)?, // last_used
+            row.get::<_, i64>(6)?,    // play_time
+        ))
+    }).map_err(|_| AppError::ProfileNotFound(id.to_string()))?;
+
+    // Update values based on input
+    if let Some(val) = updates_obj.get("name").and_then(|v| v.as_str()) {
+        current_values.0 = val.to_string();
+    }
+    if let Some(val) = updates_obj.get("description").and_then(|v| v.as_str()) {
+        current_values.1 = val.to_string();
+    }
+    if let Some(val) = updates_obj.get("icon").and_then(|v| v.as_str()) {
+        current_values.2 = val.to_string();
+    }
+    if let Some(val) = updates_obj.get("color").and_then(|v| v.as_str()) {
+        current_values.3 = val.to_string();
+    }
+    if let Some(val) = updates_obj.get("active").and_then(|v| v.as_bool()) {
+        current_values.4 = val;
+    }
+    if let Some(val) = updates_obj.get("lastUsed").or(updates_obj.get("last_used")).and_then(|v| v.as_str()) {
+        current_values.5 = val.to_string();
+    }
+    if let Some(val) = updates_obj.get("playTime").or(updates_obj.get("play_time")) {
+        if let Some(i) = val.as_i64() {
+             current_values.6 = i;
+        } else if let Some(u) = val.as_u64() {
+             current_values.6 = u as i64;
+        }
+    }
+
+    conn.execute(
+        "UPDATE profiles SET name=?1, description=?2, icon=?3, color=?4, active=?5, last_used=?6, play_time=?7 WHERE id=?8",
+        (
+            &current_values.0,
+            &current_values.1,
+            &current_values.2,
+            &current_values.3,
+            current_values.4,
+            &current_values.5,
+            current_values.6,
+            id
+        ),
+    )?;
 
     Ok(())
 }
@@ -204,4 +265,120 @@ pub async fn import_profile_from_code(state: State<'_, AppState>, code: String, 
     }
 
     Ok(new_profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    fn setup_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        // Create profiles table (simplified schema for test)
+        conn.execute(
+            "CREATE TABLE profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                color TEXT NOT NULL,
+                active BOOLEAN NOT NULL DEFAULT 0,
+                created TEXT NOT NULL,
+                last_used TEXT NOT NULL,
+                play_time INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_update_profile_db() {
+        let conn = setup_db();
+        let id = "test-id";
+
+        // Insert initial profile
+        conn.execute(
+            "INSERT INTO profiles (id, name, description, icon, color, active, created, last_used, play_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                id,
+                "Old Name",
+                "Old Desc",
+                "icon",
+                "red",
+                false,
+                "2023-01-01",
+                "2023-01-01",
+                100
+            ),
+        ).unwrap();
+
+        // Update with various fields, including camelCase
+        let updates = json!({
+            "name": "New Name",
+            "active": true,
+            "playTime": 200,
+            "lastUsed": "2023-01-02",
+            "description": "New Desc"
+        });
+
+        update_profile_db(&conn, id, &updates).expect("Update failed");
+
+        // Verify
+        let mut stmt = conn.prepare("SELECT name, description, active, play_time, last_used FROM profiles WHERE id = ?").unwrap();
+        let row = stmt.query_row([id], |row| {
+             Ok((
+                 row.get::<_, String>(0)?,
+                 row.get::<_, String>(1)?,
+                 row.get::<_, bool>(2)?,
+                 row.get::<_, i64>(3)?,
+                 row.get::<_, String>(4)?
+             ))
+        }).unwrap();
+
+        assert_eq!(row.0, "New Name");
+        assert_eq!(row.1, "New Desc");
+        assert_eq!(row.2, true);
+        assert_eq!(row.3, 200);
+        assert_eq!(row.4, "2023-01-02");
+    }
+
+    #[test]
+    fn test_update_profile_partial() {
+        let conn = setup_db();
+        let id = "test-id-2";
+
+        // Insert initial profile
+        conn.execute(
+            "INSERT INTO profiles (id, name, description, icon, color, active, created, last_used, play_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                id,
+                "Name",
+                "Desc",
+                "icon",
+                "color",
+                false,
+                "now",
+                "now",
+                0
+            ),
+        ).unwrap();
+
+        // Partial update (only color)
+        let updates = json!({
+            "color": "blue"
+        });
+
+        update_profile_db(&conn, id, &updates).expect("Update failed");
+
+        // Verify
+        let color: String = conn.query_row("SELECT color FROM profiles WHERE id = ?", [id], |r| r.get(0)).unwrap();
+        let name: String = conn.query_row("SELECT name FROM profiles WHERE id = ?", [id], |r| r.get(0)).unwrap();
+
+        assert_eq!(color, "blue");
+        assert_eq!(name, "Name"); // Unchanged
+    }
 }
