@@ -10,6 +10,7 @@ use tauri::State;
 use crate::state::AppState;
 use sha2::{Sha256, Digest};
 use futures::stream::{self, StreamExt};
+use base64::prelude::*;
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -61,7 +62,22 @@ pub async fn scan_mods(repository_path: String) -> Result<Vec<ModInfo>> {
                             version: manifest.version_number,
                             author,
                             description: manifest.description.unwrap_or_default(),
-                            icon: None, // TODO: Load icon.png if exists
+                            icon: {
+                                let icon_path = path.join("icon.png");
+                                // Use tokio::fs for non-blocking I/O in async context
+                                if let Ok(metadata) = tokio::fs::metadata(&icon_path).await {
+                                    if metadata.len() <= 2 * 1024 * 1024 { // 2MB limit
+                                        match tokio::fs::read(&icon_path).await {
+                                            Ok(bytes) => Some(format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&bytes))),
+                                            Err(_) => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            },
                             size,
                             installed: true,
                             enabled: false, // This depends on profile, scan_mods just lists repo?
@@ -95,6 +111,65 @@ fn verify_checksum(content: &[u8], expected_hash: &str) -> Result<()> {
         return Err(AppError::ChecksumMismatch(expected_hash.to_string(), computed_hash));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn test_scan_mods_loads_icon() {
+        let repo_name = format!("test_repo_icons_{}", uuid::Uuid::new_v4());
+        let repo_path = std::env::temp_dir().join(repo_name);
+        if repo_path.exists() {
+            fs::remove_dir_all(&repo_path).unwrap();
+        }
+        fs::create_dir_all(&repo_path).unwrap();
+
+        let mod_dir = repo_path.join("MyMod");
+        fs::create_dir(&mod_dir).unwrap();
+
+        // Create manifest.json
+        let manifest_content = r#"{
+            "name": "MyMod",
+            "version_number": "1.0.0",
+            "website_url": "",
+            "description": "A test mod",
+            "dependencies": []
+        }"#;
+        fs::write(mod_dir.join("manifest.json"), manifest_content).unwrap();
+
+        // Create icon.png
+        let icon_content = b"fake png content";
+        fs::write(mod_dir.join("icon.png"), icon_content).unwrap();
+
+        // Run scan_mods
+        let mods = scan_mods(repo_path.to_string_lossy().to_string()).await.unwrap();
+
+        // Verify
+        assert_eq!(mods.len(), 1);
+        let mod_info = &mods[0];
+        assert_eq!(mod_info.name, "MyMod");
+        assert!(mod_info.icon.is_some());
+        let icon_data = mod_info.icon.as_ref().unwrap();
+
+        // "fake png content" in base64 is "ZmFrZSBwbmcgY29udGVudA=="
+        // expected: "data:image/png;base64,ZmFrZSBwbmcgY29udGVudA=="
+        assert_eq!(icon_data, "data:image/png;base64,ZmFrZSBwbmcgY29udGVudA==");
+
+        // Test large icon
+        let large_icon_content = vec![0u8; 3 * 1024 * 1024]; // 3MB
+        fs::write(mod_dir.join("icon.png"), large_icon_content).unwrap();
+
+        let mods = scan_mods(repo_path.to_string_lossy().to_string()).await.unwrap();
+        assert_eq!(mods.len(), 1);
+        // Should be None because it's too large
+        assert!(mods[0].icon.is_none());
+
+        // Cleanup
+        fs::remove_dir_all(&repo_path).unwrap();
+    }
 }
 
 #[tauri::command]
