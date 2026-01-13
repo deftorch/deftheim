@@ -68,10 +68,22 @@ pub async fn update_profile(id: String, updates: serde_json::Value) -> Result<()
 }
 
 #[tauri::command]
-pub async fn delete_profile(id: String) -> Result<()> {
+pub async fn delete_profile(state: State<'_, AppState>, id: String) -> Result<()> {
     tracing::info!("Deleting profile: {}", id);
 
-    // TODO: Implement profile deletion
+    let mut conn = state.db.lock().map_err(|_| AppError::Custom("DB lock poisoned".to_string()))?;
+
+    let tx = conn.transaction().map_err(|e| AppError::Custom(e.to_string()))?;
+
+    // Delete associated mods first
+    tx.execute("DELETE FROM profile_mods WHERE profile_id = ?1", [&id])
+        .map_err(|e| AppError::Custom(e.to_string()))?;
+
+    // Delete the profile
+    tx.execute("DELETE FROM profiles WHERE id = ?1", [&id])
+        .map_err(|e| AppError::Custom(e.to_string()))?;
+
+    tx.commit().map_err(|e| AppError::Custom(e.to_string()))?;
 
     Ok(())
 }
