@@ -1,5 +1,6 @@
 use crate::{error::{Result, AppError}, models::Profile, state::AppState};
 use tauri::State;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use base64::{Engine as _, engine::general_purpose};
 use flate2::write::GzEncoder;
@@ -112,6 +113,24 @@ pub async fn list_profiles(state: State<'_, AppState>) -> Result<Vec<Profile>> {
     let mut profiles = Vec::new();
     for row in rows {
         profiles.push(row?);
+    }
+
+    // Load mods for each profile
+    let mut stmt = conn.prepare("SELECT profile_id, mod_id FROM profile_mods")?;
+    let mod_rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    let mut profile_mods_map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in mod_rows {
+        let (profile_id, mod_id) = row?;
+        profile_mods_map.entry(profile_id).or_default().push(mod_id);
+    }
+
+    for profile in &mut profiles {
+        if let Some(mods) = profile_mods_map.remove(&profile.id) {
+            profile.mods = mods;
+        }
     }
 
     Ok(profiles)
