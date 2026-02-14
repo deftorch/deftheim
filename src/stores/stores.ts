@@ -1,51 +1,5 @@
 import { createStore, reconcile } from "solid-js/store";
-
-// ============================================================================
-// TYPES
-// ============================================================================
-
-export interface ModInfo {
-  id: string;
-  name: string;
-  version: string;
-  author: string;
-  description: string;
-  icon?: string;
-  size: number;
-  installed: boolean;
-  enabled: boolean;
-  dependencies: string[];
-  categories: string[];
-  downloadUrl?: string;
-  websiteUrl?: string;
-  rating?: number;
-  downloads?: number;
-  lastUpdated: string;
-}
-
-export interface Profile {
-  id: string;
-  name: string;
-  description: string;
-  icon: string;
-  color: string;
-  mods: string[]; // mod IDs
-  active: boolean;
-  created: string;
-  lastUsed: string;
-  playTime: number;
-}
-
-export interface AppSettings {
-  valheimPath: string;
-  bepinexPath: string;
-  repositoryPath: string;
-  backupPath: string;
-  theme: "dark" | "light";
-  autoUpdate: boolean;
-  autoBackup: boolean;
-  language: string;
-}
+import { ModInfo, Profile, AppSettings } from "../types";
 
 // ============================================================================
 // MOD STORE
@@ -124,7 +78,9 @@ export const modStore = {
       this.setMods(mods);
     } catch (err) {
       console.error("Failed to load mods:", err);
-      setModState("error", (err as Error).message);
+      const message = (err as Error).message;
+      setModState("error", message);
+      uiStore.showNotification(`Failed to load mods: ${message}`, "error");
       this.setMods([]);
     } finally {
       setModState("loading", false);
@@ -193,13 +149,14 @@ export const profileStore = {
   },
 
   setActiveProfile(id: string | null) {
-    // Deactivate all profiles
-    Object.keys(profileState.profiles).forEach((profileId) => {
-      setProfileState("profiles", profileId, "active", false);
-    });
+    const previousActive = profileState.activeProfileId;
 
-    // Activate selected profile
-    if (id) {
+    // Optimistic update: Only update the changed profiles
+    if (previousActive && previousActive !== id && profileState.profiles[previousActive]) {
+      setProfileState("profiles", previousActive, "active", false);
+    }
+
+    if (id && profileState.profiles[id]) {
       setProfileState("profiles", id, "active", true);
       setProfileState("activeProfileId", id);
     } else {
@@ -224,7 +181,9 @@ export const profileStore = {
       this.setProfiles(profiles);
     } catch (err) {
       console.error("Failed to load profiles:", err);
-      setProfileState("error", (err as Error).message);
+      const message = (err as Error).message;
+      setProfileState("error", message);
+      uiStore.showNotification(`Failed to load profiles: ${message}`, "error");
       this.setProfiles([]);
     } finally {
       setProfileState("loading", false);
@@ -237,8 +196,11 @@ export const profileStore = {
       const { tauriCommands } = await import("@lib/api/tauri");
       await tauriCommands.switchProfile(id);
       this.setActiveProfile(id);
+      uiStore.showNotification("Profile switched successfully", "success");
     } catch (err) {
-      setProfileState("error", (err as Error).message);
+      const message = (err as Error).message;
+      setProfileState("error", message);
+      uiStore.showNotification(`Failed to switch profile: ${message}`, "error");
       throw err;
     } finally {
       setProfileState("loading", false);
@@ -327,11 +289,15 @@ export const settingsStore = {
 interface UIState {
   sidebarCollapsed: boolean;
   currentPage: string;
+  globalError: string | null;
+  notification: { message: string; type: "info" | "success" | "warning" | "error" } | null;
 }
 
 const [uiState, setUIState] = createStore<UIState>({
   sidebarCollapsed: false,
-  currentPage: "/"
+  currentPage: "/",
+  globalError: null,
+  notification: null
 });
 
 export const uiStore = {
@@ -349,5 +315,20 @@ export const uiStore = {
 
   setCurrentPage(page: string) {
     setUIState("currentPage", page);
+  },
+
+  setGlobalError(error: string | null) {
+    setUIState("globalError", error);
+    if (error) {
+       // Auto-clear error after 5 seconds if desired, or let user dismiss
+    }
+  },
+
+  showNotification(message: string, type: "info" | "success" | "warning" | "error" = "info") {
+    setUIState("notification", { message, type });
+    // Auto-dismiss notification
+    setTimeout(() => {
+      setUIState("notification", null);
+    }, 3000);
   }
 };
